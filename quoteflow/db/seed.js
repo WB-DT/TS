@@ -164,7 +164,9 @@ function databaseLine(values, fileId, lineNumber, edited) {
 }
 
 const SAMPLE_FILES_DIRECTORY = path.join(__dirname, "..", "sample-files");
-const QUOTE_UPLOADS_DIRECTORY = path.join(__dirname, "..", "uploads", "quotes");
+// Root of the uploads tree; seeded sample PDFs land under <root>/quotes. Tests pass
+// their own temporary root so a test run never leaves files in the repository.
+const DEFAULT_UPLOADS_DIRECTORY = path.join(__dirname, "..", "uploads");
 
 function escapePdfText(value) {
   return String(value)
@@ -214,12 +216,12 @@ function buildSampleInvoicePdf({ accountNumber, accountName, vendor, lines }) {
   return Buffer.from(pdf, "utf8");
 }
 
-async function ensureSampleFiles() {
-  await fs.mkdir(SAMPLE_FILES_DIRECTORY, { recursive: true });
+async function ensureSampleFiles(directory = SAMPLE_FILES_DIRECTORY) {
+  await fs.mkdir(directory, { recursive: true });
   const sampleNames = accountNames.map(([accountNumber, accountName]) => `${accountNumber}-${accountName}.pdf`);
   for (let index = 0; index < accountNames.length; index += 1) {
     const [accountNumber, accountName] = accountNames[index];
-    const filePath = path.join(SAMPLE_FILES_DIRECTORY, sampleNames[index]);
+    const filePath = path.join(directory, sampleNames[index]);
     try {
       await fs.access(filePath);
     } catch {
@@ -236,17 +238,18 @@ async function ensureSampleFiles() {
 }
 
 // Seeded quotes need a real file on disk so extraction and preview work.
-async function attachSampleFiles(knex) {
+async function attachSampleFiles(knex, uploadsDirectory = DEFAULT_UPLOADS_DIRECTORY, sampleFilesDirectory = SAMPLE_FILES_DIRECTORY) {
   const missing = await knex("quote_files").whereNull("storage_key").select("id", "file_name");
   if (!missing.length) return 0;
-  const sampleNames = await ensureSampleFiles();
-  await fs.mkdir(QUOTE_UPLOADS_DIRECTORY, { recursive: true });
+  const quotesDirectory = path.join(uploadsDirectory, "quotes");
+  const sampleNames = await ensureSampleFiles(sampleFilesDirectory);
+  await fs.mkdir(quotesDirectory, { recursive: true });
   const fallback = sampleNames[0];
   for (const row of missing) {
     const sampleName = sampleNames.includes(row.file_name) ? row.file_name : fallback;
-    const buffer = await fs.readFile(path.join(SAMPLE_FILES_DIRECTORY, sampleName));
+    const buffer = await fs.readFile(path.join(sampleFilesDirectory, sampleName));
     const storageFile = `${row.id}-${row.file_name}`;
-    await fs.writeFile(path.join(QUOTE_UPLOADS_DIRECTORY, storageFile), buffer);
+    await fs.writeFile(path.join(quotesDirectory, storageFile), buffer);
     await knex("quote_files").where({ id: row.id }).update({ storage_key: `uploads/quotes/${storageFile}` });
   }
   return missing.length;
@@ -261,7 +264,21 @@ function getActor(status, previousStatus, usersForQuote) {
   return usersForQuote.quoter;
 }
 
-async function seed(knex) {
+// QuoteFlow runs on the client's Dataverse Quote Log and MDM Log. The made-up
+// sample dataset below (accounts, PPLs, sales managers, 30 quotes and their
+// files) is for offline development only, so `seed` skips it unless
+// SEED_DEMO_DATA=true. Settings, sign-in accounts and the default builder
+// template are always seeded because the app cannot run without them.
+async function seed(knex, options = {}) {
+  await seedSettings(knex);
+  await seedSignInAccounts(knex);
+  await seedTemplate(knex);
+  const withDemoData = options.demo ?? process.env.SEED_DEMO_DATA === "true";
+  if (!withDemoData) return { seeded: false, quotes: 0, quoteFiles: 0 };
+  return seedDemoData(knex, options);
+}
+
+async function seedSettings(knex) {
   const defaultSettings = {
     company_name: "QuoteFlow",
     logo_path: "/quoteflow-logo.svg",
@@ -271,7 +288,10 @@ async function seed(knex) {
     const existing = await knex("settings").where({ key }).first();
     if (!existing) await knex("settings").insert({ key, value });
   }
+}
 
+// Sign-in accounts. Password checks stay in auth.js, unchanged.
+async function seedSignInAccounts(knex) {
   for (const user of users) {
     const existing = await knex("users").where({ id: user.id }).first("id");
     if (!existing) await knex("users").insert(user);
@@ -280,7 +300,10 @@ async function seed(knex) {
       if (!existingRole) await knex("user_roles").insert({ user_id: user.id, role });
     }
   }
+}
 
+// Made-up sample dataset. Only seeded when SEED_DEMO_DATA=true (see seed above).
+async function seedDemoData(knex, options = {}) {
   const accounts = accountNames.map(([account_number, account_name]) => ({
     id: accountId(account_number),
     account_number,
@@ -314,53 +337,8 @@ async function seed(knex) {
 
   const [{ count }] = await knex("quotes").count({ count: "id" });
   if (Number(count) > 0) {
-    await attachSampleFiles(knex);
+    await attachSampleFiles(knex, options.uploadsDir, options.sampleFilesDir);
     return { seeded: false, quotes: 0 };
-  }
-
-  // Seed the "Extended Prices – Qty & GP Margin" template into the builder tables.
-  const existingTemplate = await knex("templates").where({ name: "Extended Prices – Qty & GP Margin" }).first();
-  if (!existingTemplate) {
-    const templateColumns = [
-      ["Line", "A", "calculated", "lineNumber", "rowIndex + 1", false],
-      ["Competitor Item #", "B", "ocr", "competitorItemNumber", null, false],
-      ["Description", "C", "ocr", "description", null, false],
-      ["Competitor UOM", "D", "ocr", "competitorUom", null, false],
-      ["Competitor Price", "E", "ocr", "competitorPrice", null, false],
-      ["Qty", "F", "ocr", "quantity", null, false],
-      ["Extended Competitor", "G", "calculated", "extendedCompetitor", "competitorPrice * quantity", false],
-      ["Our UOM", "H", "crossReference", "ourUom", null, false],
-      ["Our Price (Matched UOM)", "I", "calculated", "ourPriceMatched", "(ourSellPrice / ourCountPerUom) * competitorCountPerUom", false],
-      ["Extended Ours", "J", "calculated", "extendedOurs", "ourPriceMatched * quantity", false],
-      ["Savings %", "K", "calculated", "savingsPercent", "(competitorPrice - ourPriceMatched) / competitorPrice", false],
-      ["Savings $", "L", "calculated", "savingsDollars", "extendedCompetitor - extendedOurs", false],
-      ["Cost", "M", "priceReport", "cost", null, true],
-      ["Extended Cost", "N", "calculated", "extendedCost", "(extendedOurs / ourSellPrice) * cost", true],
-      ["Margin", "O", "calculated", "margin", "(sell - cost) / sell", true],
-      ["Target Margin", "P", "quoter", "targetMargin", null, true],
-      ["Price at Target Margin", "Q", "calculated", "priceAtTargetMargin", "ROUNDUP(cost / (1 - targetMargin), 2)", true],
-      ["Pricing Method", "R", "priceReport", "pricingMethod", null, true],
-      ["Final Price", "S", "quoter", "finalPrice", null, false],
-      ["Note", "T", "quoter", "note", null, false],
-    ];
-    const templateId = randomUUID();
-    await knex("templates").insert({ id: templateId, name: "Extended Prices – Qty & GP Margin", active: true, created_by_id: "manager" });
-    const versionId = randomUUID();
-    await knex("template_versions").insert({ id: versionId, template_id: templateId, version: 1, file_name: "extended-prices-qty-gp.xlsx", published_at: Math.floor(Date.now() / 1000) });
-    for (let index = 0; index < templateColumns.length; index += 1) {
-      const [header, excelColumn, source, fieldKey, formula, internalOnly] = templateColumns[index];
-      await knex("template_columns").insert({
-        id: randomUUID(),
-        version_id: versionId,
-        position: index + 1,
-        header,
-        excel_column: excelColumn,
-        source,
-        field_key: fieldKey,
-        formula,
-        internal_only: internalOnly,
-      });
-    }
   }
 
   const now = Math.floor(Date.now() / 1000);
@@ -527,8 +505,56 @@ async function seed(knex) {
     }
   });
 
-  await attachSampleFiles(knex);
+  await attachSampleFiles(knex, options.uploadsDir, options.sampleFilesDir);
   return { seeded: true, quotes: 30, quoteFiles: 30 };
+}
+
+// The default builder template is configuration, not demo data, so it is always seeded.
+async function seedTemplate(knex) {
+  // Seed the "Extended Prices – Qty & GP Margin" template into the builder tables.
+  const existingTemplate = await knex("templates").where({ name: "Extended Prices – Qty & GP Margin" }).first();
+  if (!existingTemplate) {
+    const templateColumns = [
+      ["Line", "A", "calculated", "lineNumber", "rowIndex + 1", false],
+      ["Competitor Item #", "B", "ocr", "competitorItemNumber", null, false],
+      ["Description", "C", "ocr", "description", null, false],
+      ["Competitor UOM", "D", "ocr", "competitorUom", null, false],
+      ["Competitor Price", "E", "ocr", "competitorPrice", null, false],
+      ["Qty", "F", "ocr", "quantity", null, false],
+      ["Extended Competitor", "G", "calculated", "extendedCompetitor", "competitorPrice * quantity", false],
+      ["Our UOM", "H", "crossReference", "ourUom", null, false],
+      ["Our Price (Matched UOM)", "I", "calculated", "ourPriceMatched", "(ourSellPrice / ourCountPerUom) * competitorCountPerUom", false],
+      ["Extended Ours", "J", "calculated", "extendedOurs", "ourPriceMatched * quantity", false],
+      ["Savings %", "K", "calculated", "savingsPercent", "(competitorPrice - ourPriceMatched) / competitorPrice", false],
+      ["Savings $", "L", "calculated", "savingsDollars", "extendedCompetitor - extendedOurs", false],
+      ["Cost", "M", "priceReport", "cost", null, true],
+      ["Extended Cost", "N", "calculated", "extendedCost", "(extendedOurs / ourSellPrice) * cost", true],
+      ["Margin", "O", "calculated", "margin", "(sell - cost) / sell", true],
+      ["Target Margin", "P", "quoter", "targetMargin", null, true],
+      ["Price at Target Margin", "Q", "calculated", "priceAtTargetMargin", "ROUNDUP(cost / (1 - targetMargin), 2)", true],
+      ["Pricing Method", "R", "priceReport", "pricingMethod", null, true],
+      ["Final Price", "S", "quoter", "finalPrice", null, false],
+      ["Note", "T", "quoter", "note", null, false],
+    ];
+    const templateId = randomUUID();
+    await knex("templates").insert({ id: templateId, name: "Extended Prices – Qty & GP Margin", active: true, created_by_id: "manager" });
+    const versionId = randomUUID();
+    await knex("template_versions").insert({ id: versionId, template_id: templateId, version: 1, file_name: "extended-prices-qty-gp.xlsx", published_at: Math.floor(Date.now() / 1000) });
+    for (let index = 0; index < templateColumns.length; index += 1) {
+      const [header, excelColumn, source, fieldKey, formula, internalOnly] = templateColumns[index];
+      await knex("template_columns").insert({
+        id: randomUUID(),
+        version_id: versionId,
+        position: index + 1,
+        header,
+        excel_column: excelColumn,
+        source,
+        field_key: fieldKey,
+        formula,
+        internal_only: internalOnly,
+      });
+    }
+  }
 }
 
 module.exports = { seed, users, accountNames, statusNames, salesManagers, pplNames };

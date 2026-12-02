@@ -16,33 +16,15 @@ const iconMarkup = {
   settings: '<svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="2.5" stroke="currentColor" stroke-width="1.4"/><path d="M10 2.8v2M10 15.2v2M2.8 10h2M15.2 10h2M5 5l1.4 1.4M13.6 13.6 15 15M15 5l-1.4 1.4M6.4 13.6 5 15" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
 };
 
-const pageCopy = {
-     "/manager/request-log": ["Request log", "The team's Quote Log and MDM Log, imported from Dataverse."],
-  "/qualifier/request-log": ["Request log", "The team's Quote Log and MDM Log, imported from Dataverse."],
-   "/margin/locked-prices": ["Locked prices", "Prices locked into customer accounts. Import CSV files and review margins."],
-  "/margin/my-settings": ["My settings", "Adjust how QuoteFlow looks for you."],
-  "/qualifier/my-settings": ["My settings", "Adjust how QuoteFlow looks for you."],
-"/manager/my-settings": ["My settings", "Adjust how QuoteFlow looks for you."],
-"/quoter/my-settings": ["My settings", "Adjust how QuoteFlow looks for you."],
-"/reviser/my-settings": ["My settings", "Adjust how QuoteFlow looks for you."],
-  "/rep/home": ["Dashboard", "Your requests at a glance."],
-  "/rep/new-quote-request": ["New quote request", "Share the opportunity details so a Quoter can prepare a response."],
-  "/rep/my-requests": ["My requests", "Track quote requests submitted from your account."],
-  "/qualifier/home": ["Dashboard", "Your screening queue at a glance."],
-  "/qualifier/screening-queue": ["Screening queue", "Review new submissions."],
-  "/manager/home": ["Dashboard", "Your team's day at a glance."],
-  "/manager/assignments": ["Assignments", "Review work that is ready to assign or already assigned."],
-  "/manager/reports": ["Reports", "Pipeline, cycle time, and coaching reports."],
-  "/manager/templates": ["Templates", "Build and publish quote export templates."],
-  "/manager/settings": ["Settings", "Manage users, roles, and access."],
-  "/quoter/home": ["Dashboard", "Your quote queue at a glance."],
-  "/quoter/my-quotes": ["My quotes", "Track the quotes assigned to your account."],
-  "/quoter/quote-workspace": ["Quote workspace", "Run extraction, manage files, and price the quote."],
-  "/reviser/home": ["Dashboard", "Your review queue at a glance."],
-  "/reviser/review-queue": ["Review queue", "Quotes waiting for your review."],
-  "/manager/approval-queue": ["Approval queue", "Quotes waiting for approval."],
-  "/reviser/approval-queue": ["Approval queue", "Quotes waiting for approval."],
-};
+// Headings and one-line descriptions for every page. They arrive with the
+// workspace payload, which is built from pages.config.js, so the menu and the copy
+// cannot disagree and no page can be added to only one of them.
+let pageCopy = {};
+
+function setPageCatalog(pages) {
+  pageCopy = {};
+  for (const page of pages || []) pageCopy[page.href] = [page.title, page.description];
+}
 
 const statusTone = {
   Submitted: "info",
@@ -79,7 +61,7 @@ function quoteTable(quotes, heading, options = {}) {
   if (!quotes.length) {
     return '<section class="items-section empty-state"><p>No quotes in this view.</p></section>';
   }
-  const { quoters = [], statusOptions = null, allowAssignment = false, rowLink = false } = options;
+  const { quoters = [], statusOptions = null, allowAssignment = false, rowLink = false, workspaceLink = false } = options;
   const actionsHeading = allowAssignment || statusOptions ? "<th scope=\"col\">Workflow action</th>" : "";
   const rows = quotes.map((quote) => {
     const availableStatuses = statusOptions ? statusOptions(quote) : [];
@@ -92,7 +74,7 @@ function quoteTable(quotes, heading, options = {}) {
       ? `<td><form class="quote-action-form" data-action="assign" data-quote-id="${escapeHtml(quote.databaseId)}"><label class="visually-hidden" for="assign-${escapeHtml(quote.databaseId)}">Assign ${escapeHtml(quote.id)} to Quoter</label><select id="assign-${escapeHtml(quote.databaseId)}" name="quoterId" required><option value="">Choose Quoter</option>${quoters.map((quoter) => `<option value="${escapeHtml(quoter.id)}"${quoter.id === quote.assignedQuoterId ? " selected" : ""}>${escapeHtml(quoter.name)} (${escapeHtml(quoter.team)})</option>`).join("")}</select><button class="table-action-button" type="submit">Assign</button><span class="action-result" role="status"></span></form></td>`
       : "";
     return `<tr${rowLink ? ` class="quote-log-row" data-quote-id="${escapeHtml(quote.databaseId)}" tabindex="0" role="button" aria-label="Open ${escapeHtml(quote.id)}"` : ""}>
-      <td><strong class="quote-id">${escapeHtml(quote.id)}</strong><small class="table-secondary">Updated ${escapeHtml(quote.updated)}</small></td>
+      <td>${workspaceLink ? `<a class="quote-id" href="/quoter/quote-workspace?id=${encodeURIComponent(quote.databaseId)}">${escapeHtml(quote.id)}</a>` : `<strong class="quote-id">${escapeHtml(quote.id)}</strong>`}<small class="table-secondary">Updated ${escapeHtml(quote.updated)}</small></td>
       <td>${escapeHtml(quote.supplier || "Not detected")}</td>
       <td>${escapeHtml(quote.owner)}</td>
       <td>${new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(quote.amount)}</td>
@@ -124,7 +106,7 @@ function renderMetrics(quotes, reports) {
   const edited = (reports.ocrAccuracy || []).reduce((sum, row) => sum + Number(row.edited_field_count || 0), 0);
   const extracted = (reports.ocrAccuracy || []).reduce((sum, row) => sum + Number(row.extracted_field_count || 0), 0);
   const editedPercent = extracted ? `${(edited * 100 / extracted).toFixed(1)}%` : "0.0%";
-  return `<div class="metric-grid">${metricCard("Quotes tracked", String(cycleRows.length), "All seeded and submitted quotes")}${metricCard("Avg. screening", `${average("screening_seconds")} d`, "Time recorded in screening", "info")}${metricCard("Approved decisions", String(approvalCount), "Recorded final outcomes", "success")}${metricCard("OCR fields edited", editedPercent, `${edited} of ${extracted} extracted fields`, "review")}</div>${quoteTable(quotes, "Recent quote activity")}`;
+  return `<div class="metric-grid">${metricCard("Quotes tracked", String(cycleRows.length), "All submitted quotes")}${metricCard("Avg. screening", `${average("screening_seconds")} d`, "Time recorded in screening", "info")}${metricCard("Approved decisions", String(approvalCount), "Recorded final outcomes", "success")}${metricCard("OCR fields edited", editedPercent, `${edited} of ${extracted} extracted fields`, "review")}</div>${quoteTable(quotes, "Recent quote activity")}`;
 }
 
 function renderWorkload(workload) {
@@ -159,79 +141,14 @@ function renderBrandingPage(branding) {
     <form class="branding-form" id="company-form">
       <div class="branding-field"><label for="company-name-input">Company name</label><input id="company-name-input" name="companyName" type="text" value="${escapeHtml(branding.companyName)}" maxlength="120" required /></div>
       <div class="branding-field"><label for="company-logo-input">Company logo</label><img class="branding-logo-preview" id="branding-logo-preview" src="${escapeHtml(branding.logoPath)}" alt="Current company logo preview" /><input id="company-logo-input" name="logo" type="file" accept="image/png,image/jpeg,image/webp" aria-describedby="logo-file-help" /><p class="section-description" id="logo-file-help">PNG, JPEG, or WebP, up to 5 MB.</p></div>
+      <div class="branding-field"><label for="brand-primary-input">Primary brand color</label><input id="brand-primary-input" name="primaryColor" type="color" value="${escapeHtml(branding.primaryColor || "#12355B")}" aria-describedby="brand-color-help" /></div>
+      <div class="branding-field"><label for="brand-secondary-input">Secondary brand color</label><input id="brand-secondary-input" name="secondaryColor" type="color" value="${escapeHtml(branding.secondaryColor || "#1D6FD8")}" aria-describedby="brand-color-help" /><p class="section-description" id="brand-color-help">Used on the customer quote: the primary color on the savings banner, the secondary color on the header line and buttons. Savings always show in green.</p></div>
+      <div class="branding-field"><label for="brand-slogan-input">Company slogan</label><input id="brand-slogan-input" name="slogan" type="text" value="${escapeHtml(branding.slogan || "")}" maxlength="120" /></div>
       <p class="branding-feedback" id="branding-feedback" role="status" aria-live="polite"></p>
       <div class="branding-actions"><button class="analyze-button" type="submit"><span>Save branding</span></button></div>
     </form>
     <form id="branding-logo-form" hidden></form>
   </section>`;
-}
-
-function quoteLogRow(quote) {
-  const isAsap = quote.priority === "ASAP";
-  const neededBy = quote.neededBy ? new Date(`${quote.neededBy}T00:00:00`).toLocaleDateString("en-US") : "";
-  return `<tr class="quote-log-row" data-quote-id="${escapeHtml(quote.databaseId)}" data-type="${escapeHtml(quote.quoteType)}" data-status="${escapeHtml(quote.status)}" data-priority="${escapeHtml(quote.priority)}" data-quoter="${escapeHtml(quote.assignedQuoterId || "")}" tabindex="0" role="button" aria-label="Open ${escapeHtml(quote.id)}">
-    <td><strong class="quote-id">${escapeHtml(quote.id)}</strong></td>
-    <td><span class="type-badge type-badge--${quote.quoteType === "MDM" ? "mdm" : "quote"}">${escapeHtml(quote.quoteType)}</span></td>
-    <td>${escapeHtml(quote.accountNumber || "—")}</td>
-    <td>${escapeHtml(quote.companyName || quote.accountName || "—")}</td>
-    <td>${escapeHtml(quote.rep || "—")}</td>
-    <td>${escapeHtml(quote.submitterRole || "—")}</td>
-    <td>${isAsap ? `<span class="status-pill status-pill--error">ASAP${neededBy ? ` · ${escapeHtml(neededBy)}` : ""}</span>` : '<span class="status-pill status-pill--info">Standard</span>'}</td>
-    <td>${statusPill(quote.status)}</td>
-    <td>${escapeHtml(quote.assignedToName || "Unassigned")}</td>
-    <td>${escapeHtml(quote.submitted)}</td>
-  </tr>`;
-}
-
-function renderQuoteLog(quotes, quoters) {
-  const statuses = [...new Set(quotes.map((quote) => quote.status))].sort();
-  const rows = quotes.map(quoteLogRow).join("");
-  return `<section class="items-section" aria-label="Quote log">
-    <div class="items-heading"><div><h2>Quote log</h2><p class="section-description" id="quote-log-count">${quotes.length} submissions</p></div><span class="item-count">LIVE DATA</span></div>
-    <div class="log-filters" role="group" aria-label="Filter quote log">
-      <label>Type <select id="filter-type"><option value="">All</option><option>Quote</option><option>MDM</option></select></label>
-      <label>Status <select id="filter-status"><option value="">All</option>${statuses.map((status) => `<option>${escapeHtml(status)}</option>`).join("")}</select></label>
-      <label>Priority <select id="filter-priority"><option value="">All</option><option>Standard</option><option>ASAP</option></select></label>
-      <label>Quoter <select id="filter-quoter"><option value="">All</option>${quoters.map((quoter) => `<option value="${escapeHtml(quoter.id)}">${escapeHtml(quoter.name)}</option>`).join("")}</select></label>
-    </div>
-    <div class="table-scroll"><table><caption class="visually-hidden">All quote submissions</caption>
-      <thead><tr><th scope="col">Number</th><th scope="col">Type</th><th scope="col">Account</th><th scope="col">Company</th><th scope="col">Rep</th><th scope="col">Submitter role</th><th scope="col">Priority</th><th scope="col">Status</th><th scope="col">Assigned quoter</th><th scope="col">Submitted</th></tr></thead>
-      <tbody id="quote-log-body">${rows}</tbody>
-    </table></div>
-    <div class="quote-detail-panel" id="quote-detail-panel" hidden></div>
-  </section>`;
-}
-
-function bindQuoteLogFilters() {
-  const filters = ["filter-type", "filter-status", "filter-priority", "filter-quoter"].map((id) => document.getElementById(id));
-  const body = document.getElementById("quote-log-body");
-  const count = document.getElementById("quote-log-count");
-  const panel = document.getElementById("quote-detail-panel");
-
-  function applyFilters() {
-    const [type, status, priority, quoter] = filters.map((filter) => filter.value);
-    let visible = 0;
-    for (const row of body.querySelectorAll(".quote-log-row")) {
-      const show = (!type || row.dataset.type === type)
-        && (!status || row.dataset.status === status)
-        && (!priority || row.dataset.priority === priority)
-        && (!quoter || row.dataset.quoter === quoter);
-      row.hidden = !show;
-      if (show) visible += 1;
-    }
-    count.textContent = `${visible} submission${visible === 1 ? "" : "s"}`;
-  }
-  for (const filter of filters) filter.addEventListener("change", applyFilters);
-
-  body.addEventListener("click", (event) => {
-    const row = event.target.closest(".quote-log-row");
-    if (row) openQuoteDetail(row.dataset.quoteId, panel);
-  });
-  body.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" && event.key !== " ") return;
-    const row = event.target.closest(".quote-log-row");
-    if (row) { event.preventDefault(); openQuoteDetail(row.dataset.quoteId, panel); }
-  });
 }
 
 async function openQuoteDetail(quoteId, panel) {
@@ -330,7 +247,47 @@ function renderReassignments(reassignments, quoters) {
   </section>`;
 }
 
-function renderRoleHome(role, quotes, user, reports, reassignments = [], quoters = []) {
+// [Dataverse map] cr714_quotelog summary, brought over from the original single-page
+// QuoteFlow dashboard (total, needs assignment, awaiting approval, pipeline value).
+function renderDataverseOverview() {
+  return `<section class="items-section" id="dv-overview" aria-label="Live Dataverse quote log">
+    <div class="items-heading"><div><h2>Live Dataverse quote log</h2><p class="section-description" id="dv-overview-meta">Reading cr714_quotelog…</p></div><span class="item-count">DATAVERSE</span></div>
+    <div class="metric-grid" id="dv-overview-cards"></div>
+    <div class="table-scroll"><table><caption class="visually-hidden">Newest Dataverse quote log rows</caption><thead><tr><th scope="col">Quote</th><th scope="col">Company</th><th scope="col">Assigned to</th><th scope="col">Stage</th><th scope="col">Value</th></tr></thead><tbody id="dv-overview-rows"></tbody></table></div>
+  </section>`;
+}
+
+async function loadDataverseOverview() {
+  const cards = document.getElementById("dv-overview-cards");
+  const meta = document.getElementById("dv-overview-meta");
+  const body = document.getElementById("dv-overview-rows");
+  if (!cards || !meta || !body) return;
+  const money = (value) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(Number(value) || 0);
+  try {
+    const request = window.QuoteFlowMsal?.fetchWithRefresh || fetch;
+    const response = await request("/api/dataverse/overview", { headers: { Accept: "application/json" } });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || "The Dataverse quote log could not be read.");
+    meta.textContent = `${payload.total} Quote Log rows · last read ${payload.syncedAt ? new Date(payload.syncedAt).toLocaleTimeString("en-US") : "never"} · ${payload.baseUrl || ""}`;
+    cards.innerHTML = [
+      metricCard("Total quotes", String(payload.total || 0), "Rows in cr714_quotelog"),
+      metricCard("Needs assignment", String(payload.needsAssignment || 0), "Submitted or ready to assign", payload.needsAssignment ? "review" : "info"),
+      metricCard("Awaiting approval", String(payload.awaitingApproval || 0), "ASAP manager approval pending", payload.awaitingApproval ? "review" : "info"),
+      metricCard("Pipeline value", money(payload.pipelineValue), "Sum of cr714_wbsellpricetotal"),
+    ].join("");
+    body.innerHTML = (payload.recent || []).map((row) => `<tr>
+      <td><strong class="quote-id">${escapeHtml(row.quoteNumber)}</strong></td>
+      <td>${escapeHtml(row.companyName || "—")}</td>
+      <td>${escapeHtml(row.assignedTo || "Unassigned")}</td>
+      <td>${statusPill(row.stage)}</td>
+      <td>${money(row.value)}</td>
+    </tr>`).join("") || '<tr><td colspan="5">No Dataverse rows yet. Open the request log and sync.</td></tr>';
+  } catch (error) {
+    meta.textContent = error.message;
+  }
+}
+
+function renderRoleHome(role, quotes, user, reports, reassignments = [], quoters = [], dataverse = null) {
   const mine = quotes.filter((quote) => quote.assignedQuoterId === user.id || quote.submittedBy === user.email);
   const open = quotes.filter(HOME_FILTERS.open);
   const dueToday = open.filter(HOME_FILTERS.dueToday);
@@ -402,10 +359,11 @@ function renderRoleHome(role, quotes, user, reports, reassignments = [], quoters
   <div class="metric-grid" id="home-cards">${cards.join("")}</div>
   ${role === "Manager" ? renderReassignments(reassignments, quoters) : ""}
   <section class="items-section" id="home-list-section" aria-label="Filtered list" hidden><div class="items-heading"><div><h2 id="home-list-title">Quotes</h2></div></div><div class="table-scroll"><table><caption class="visually-hidden">Filtered quotes</caption><thead><tr><th scope="col">Quote</th><th scope="col">Company</th><th scope="col">Priority</th><th scope="col">Status</th></tr></thead><tbody id="home-list-body"></tbody></table></div></section>
+  ${dataverse?.configured && dataverse?.signedIn ? renderDataverseOverview() : ""}
   <div class="quote-detail-panel" id="quote-detail-panel" hidden></div>`;
 }
 
-function bindRoleHome(quotes) {
+function bindRoleHome(quotes, dataverse = null) {
   const panel = document.getElementById("quote-detail-panel");
   const openRow = (container, event) => {
     const row = event.target.closest(".quote-log-row");
@@ -429,6 +387,7 @@ function bindRoleHome(quotes) {
     listSection.scrollIntoView({ behavior: "smooth", block: "start" });
   });
   document.getElementById("home-list-body").addEventListener("click", (event) => openRow(null, event));
+  if (dataverse?.configured && dataverse?.signedIn) loadDataverseOverview();
 }
 
 function screeningChecklistRow(label, ok, hint) {
@@ -848,8 +807,8 @@ function bindSendToCustomerPanel(panel) {
   });
 }
 
-function renderPageContent(page, quotes, user, reports, quoters, branding, reassignments = []) {
-  const [title, description] = pageCopy[page.href];
+function renderPageContent(page, quotes, user, reports, quoters, branding, reassignments = [], dataverse = null) {
+  const [title, description] = pageCopy[page.href] || [page.label || "QuoteFlow", ""];
   const pageContent = document.querySelector("#page-content");
   pageContent.innerHTML = `<section class="intro" aria-labelledby="page-title"><div><p class="eyebrow">${escapeHtml(user.role.toUpperCase())} WORKSPACE</p><h1 id="page-title">${escapeHtml(title)}</h1><p class="intro-copy">${escapeHtml(description)}</p></div><span class="page-index">${escapeHtml(user.role.toUpperCase())}</span></section><div id="page-body"></div><footer class="footer"><span>QUOTEFLOW DOCUMENT WORKSPACE</span><span>${escapeHtml(user.role.toUpperCase())} VIEW</span></footer>`;
   const pageBody = document.querySelector("#page-body");
@@ -876,7 +835,7 @@ function renderPageContent(page, quotes, user, reports, quoters, branding, reass
           </form>
           <div id="xref-runs"></div>
         </section>
-        <section class="xr-detail" id="xref-detail" aria-live="polite" hidden></section>
+        <section class="xr-detail" id="xref-detail" tabindex="-1" aria-live="polite" aria-label="Run detail" hidden></section>
       </div>`;
     return;
   }
@@ -893,7 +852,7 @@ function renderPageContent(page, quotes, user, reports, quoters, branding, reass
             <p class="request-feedback" id="ocr-status" role="status" aria-live="polite"></p>
           </div>
         </section>
-        <div id="ocr-results" aria-live="polite"></div>
+        <div id="ocr-results" aria-live="polite"><p class="empty-items">Choose a PDF or photo, then select Read document. The file is read here and is not saved.</p></div>
       </div>`;
     return;
   }
@@ -901,14 +860,23 @@ function renderPageContent(page, quotes, user, reports, quoters, branding, reass
    if (page.href.endsWith("/request-log")) {
     pageBody.innerHTML = `
       <div id="request-log-root">
-        <section class="request-section items-section" aria-labelledby="rl-import-title">
-          <div class="items-heading"><div><h2 class="section-title" id="rl-import-title">Import the Dataverse export</h2><p class="section-description">Upload the .xlsx export of the Quote Log, the MDM Log, or both. New rows are added and changed rows are updated. Nothing is ever deleted.</p></div></div>
-          <div class="rl-import-row">
-            <label class="visually-hidden" for="rl-file">Dataverse export (.xlsx)</label>
-            <input id="rl-file" type="file" accept=".xlsx" />
-            <button class="settings-save-button" id="rl-import" type="button">Import</button>
-            <p class="request-feedback" id="rl-import-status" role="status" aria-live="polite"></p>
+        <section class="request-section items-section" aria-labelledby="rl-sync-title">
+          <div class="items-heading"><div><h2 class="section-title" id="rl-sync-title">Dataverse</h2><p class="section-description" id="rl-sync-meta">Checking the Dataverse connection…</p></div><span class="item-count">LIVE DATA</span></div>
+          <div class="rl-sync-row">
+            <button class="settings-save-button" id="rl-sync" type="button" hidden>Sync from Dataverse</button>
+            <button class="secondary-button" id="rl-export" type="button">Export CSV</button>
+            <p class="request-feedback" id="rl-sync-status" role="status" aria-live="polite"></p>
           </div>
+          <details class="rl-import-fallback">
+            <summary>Import an .xlsx export instead</summary>
+            <p class="section-description">Fallback for when browser sign-in is not available. New rows are added and changed rows are updated. Nothing is ever deleted.</p>
+            <div class="rl-import-row">
+              <label class="visually-hidden" for="rl-file">Dataverse export (.xlsx)</label>
+              <input id="rl-file" type="file" accept=".xlsx" />
+              <button class="secondary-button" id="rl-import" type="button">Import</button>
+              <p class="request-feedback" id="rl-import-status" role="status" aria-live="polite"></p>
+            </div>
+          </details>
         </section>
         <div class="rl-tabs" role="tablist" aria-label="Log">
           <button type="button" role="tab" aria-selected="true" data-log-tab="quote">Quote Log</button>
@@ -963,7 +931,7 @@ function renderPageContent(page, quotes, user, reports, quoters, branding, reass
           <p class="request-feedback" id="teams-import-status" role="status" aria-live="polite"></p>
         </form>
       </section>
-      <div id="teams-import-results"></div>`;
+      <div id="teams-import-results" aria-live="polite"></div>`;
     return;
   }
     if (page.href.endsWith("/my-settings")) {
@@ -1003,11 +971,6 @@ function renderPageContent(page, quotes, user, reports, quoters, branding, reass
     pageBody.append(document.querySelector("#quote-workspace-template").content.cloneNode(true));
     return;
   }
-  if (page.href === "/manager/quote-log") {
-    pageBody.innerHTML = renderQuoteLog(quotes, quoters);
-    bindQuoteLogFilters(quotes);
-    return;
-  }
   if (page.href === "/manager/settings") {
     pageBody.innerHTML = '<div class="users-page" id="users-root"><p class="section-description">Loading users…</p></div>';
     return;
@@ -1020,8 +983,8 @@ function renderPageContent(page, quotes, user, reports, quoters, branding, reass
     "/reviser/home": "Reviser",
   };
   if (homePages[page.href]) {
-    pageBody.innerHTML = renderRoleHome(homePages[page.href], quotes, user, reports, reassignments, quoters);
-    bindRoleHome(quotes);
+    pageBody.innerHTML = renderRoleHome(homePages[page.href], quotes, user, reports, reassignments, quoters, dataverse);
+    bindRoleHome(quotes, dataverse);
     return;
   }
 
@@ -1045,8 +1008,8 @@ function renderPageContent(page, quotes, user, reports, quoters, branding, reass
       if (row) openScreeningPanel(row.dataset.quoteId, panel, screeningSettings);
     };
     const tableBody = pageBody.querySelector("tbody");
-    tableBody.addEventListener("click", openRow);
-    tableBody.addEventListener("keydown", (event) => {
+    tableBody?.addEventListener("click", openRow);
+    tableBody?.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       if (event.target.closest(".quote-log-row")) { event.preventDefault(); openRow(event); }
     });
@@ -1061,8 +1024,8 @@ function renderPageContent(page, quotes, user, reports, quoters, branding, reass
       if (row) openReviserPanel(row.dataset.quoteId, panel);
     };
     const tableBody = pageBody.querySelector("tbody");
-    tableBody.addEventListener("click", openRow);
-    tableBody.addEventListener("keydown", (event) => {
+    tableBody?.addEventListener("click", openRow);
+    tableBody?.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       if (event.target.closest(".quote-log-row")) { event.preventDefault(); openRow(event); }
     });
@@ -1103,6 +1066,7 @@ function renderPageContent(page, quotes, user, reports, quoters, branding, reass
     pageBody.innerHTML = quoteTable(quotes, title, {
       quoters,
       allowAssignment: page.href === "/manager/assignments",
+      workspaceLink: page.href === "/quoter/my-quotes",
       statusOptions: ["/manager/approval-queue", "/reviser/approval-queue", "/quoter/my-quotes"].includes(page.href)
         ? (quote) => statusOptionsFor(page, quote, user)
         : null,
@@ -1134,7 +1098,7 @@ function renderNavigation(user, navigation, currentPath, branding) {
     const settingsHref = navigation.find((item) => item.href.endsWith("/my-settings"))?.href || "#";
   document.querySelector("#user-avatar").href = settingsHref;
   document.querySelector("#user-name").href = settingsHref;
-  document.querySelector("#breadcrumb").innerHTML = `Documents <span aria-hidden="true">/</span> ${escapeHtml(pageCopy[currentPath][0])}`;
+  document.querySelector("#breadcrumb").innerHTML = `Documents <span aria-hidden="true">/</span> ${escapeHtml(pageCopy[currentPath]?.[0] || currentPath)}`;
   const companyLogo = document.querySelector("#brand-logo");
   const hasCompanyLogo = branding.logoPath && !branding.logoPath.includes("quoteflow-logo.svg");
   companyLogo.hidden = !hasCompanyLogo;
@@ -1153,6 +1117,7 @@ async function loadWorkspace() {
     if (!response.ok) throw new Error("Workspace could not be loaded.");
 
     const workspace = await response.json();
+    setPageCatalog(workspace.pages);
     const path = window.location.pathname;
     const page = workspace.navigation.find((item) => item.href === path);
     if (!page) {
@@ -1161,7 +1126,7 @@ async function loadWorkspace() {
     }
 
     renderNavigation(workspace.user, workspace.navigation, path, workspace.branding);
-    renderPageContent(page, workspace.quotes, workspace.user, workspace.reports, workspace.quoters, workspace.branding, workspace.reassignments);
+    renderPageContent(page, workspace.quotes, workspace.user, workspace.reports, workspace.quoters, workspace.branding, workspace.reassignments, workspace.dataverse);
     document.body.dataset.workspaceReady = "true";
     document.body.classList.remove("auth-loading");
     document.dispatchEvent(new Event("workspace:ready"));
@@ -1171,6 +1136,8 @@ async function loadWorkspace() {
       button.disabled = true;
       try {
         await fetch("/api/auth/logout", { method: "POST" });
+        // Also drop the browser's Microsoft cache, or the next visit reuses it silently.
+        await window.QuoteFlowMsal?.clear?.();
         window.location.assign("/login");
       } catch {
         button.disabled = false;
@@ -1203,7 +1170,8 @@ async function loadWorkspace() {
         }
       });
     }
-  } catch {
+  } catch (error) {
+    console.error("Workspace failed to load:", error);
     document.body.classList.remove("auth-loading");
     document.querySelector("#page-content").textContent = "Workspace could not be loaded. Refresh to try again.";
   }
@@ -1229,10 +1197,13 @@ function bindBrandingForms(branding) {
     feedback.textContent = "Saving...";
     try {
       const companyName = companyForm.elements.companyName.value.trim();
+      const primaryColor = companyForm.elements.primaryColor.value;
+      const secondaryColor = companyForm.elements.secondaryColor.value;
+      const slogan = companyForm.elements.slogan.value.trim();
       const response = await fetch("/api/branding", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ companyName }),
+        body: JSON.stringify({ companyName, primaryColor, secondaryColor, slogan }),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Branding could not be saved.");

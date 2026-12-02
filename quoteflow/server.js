@@ -18,13 +18,17 @@ const pricing = require("./pricing");
 const xref = require("./xref");
 const ocr = require("./ocr");
 const dataverseLogs = require("./dataverse-logs");
+const dataverse = require("./dataverse");
 const lockedPrices = require("./locked-prices");
 const teamsImport = require("./teams-import");
 const quoteTemplates = require("./templates");
 const database = require("./db");
+const { config, validate } = require("./config");
+const { logger, requestLogger } = require("./logger");
+const pages = require("./pages.config");
 
 const app = express();
-const port = process.env.PORT || 3000;
+const port = config.port;
 const brandImageTypes = new Map([
   ["image/png", ".png"],
   ["image/jpeg", ".jpg"],
@@ -90,15 +94,78 @@ const reportUpload = multer({
 
 app.use(express.json({ limit: "2mb" }));
 app.use(auth.sessionMiddleware);
-auth.registerAuthRoutes(app);
-require("./microsoft-auth").register(app, { database, safeUser: auth.safeUser, landingPath: auth.landingPath });
-app.use(express.static(path.join(__dirname, "public"), { index: false }));
+app.use(requestLogger);
 
-app.get("/login", auth.redirectIfAuthenticated, (_request, response) => {
-  response.sendFile(path.join(__dirname, "views", "login.html"));
+// Liveness and readiness in one: no sign-in, no cache, and it touches the database
+// the app cannot work without. Anything watching the app can poll this.
+app.get("/healthz", async (_request, response) => {
+  try {
+    await database.connection.raw("select 1");
+    response.set("Cache-Control", "no-store").json({ status: "ok", uptime: Math.round(process.uptime()) });
+  } catch (error) {
+    logger.exception("Health check failed", error);
+    response.status(503).set("Cache-Control", "no-store").json({ status: "unavailable" });
+  }
 });
 
+auth.registerAuthRoutes(app);
+require("./microsoft-auth").register(app, { database, safeUser: auth.safeUser, landingPath: auth.landingPath });
+// Sign in with Microsoft in the browser (MSAL) + hand the Dataverse token to the server.
+require("./dataverse-auth").register(app, { database, safeUser: auth.safeUser, landingPath: auth.landingPath });
+app.use(express.static(path.join(__dirname, "public"), { index: false }));
+
+// MSAL browser build, served from the installed package so sign-in works without a
+// CDN and keeps the version the app was tested with.
+app.get("/vendor/msal-browser.min.js", async (_request, response, next) => {
+  try {
+    // The package's exports map hides lib/*, so resolve the package root instead.
+    const packageRoot = path.dirname(require.resolve("@azure/msal-browser/package.json"));
+    const body = await fs.readFile(path.join(packageRoot, "lib", "msal-browser.min.js"));
+    response.type("application/javascript").set("Cache-Control", "public, max-age=86400").send(body);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// sendFile() refuses any path that runs through a dot-directory (for example a Windows
+// worktree at C:\Users\me\.freebuff\...), which turned every page route into a 404.
+// Reading the file and sending the buffer works wherever the app is checked out.
+async function sendPage(response, next, filePath) {
+  try {
+    response.type(path.extname(filePath)).send(await fs.readFile(filePath));
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      response.status(404).send("Page not found.");
+      return;
+    }
+    next(error);
+  }
+}
+
+// Serve the attached Dataverse-connected SPA as the live surface (Option B).
+// The SPA authenticates directly to Dataverse from the browser via MSAL and
+// stores its config in localStorage, so the server is a static host for it.
+const spaRoot = path.join(__dirname, "..");
+
+/** The original single-page QuoteFlow is still available for reference. */
+app.get("/index.html", (_request, response, next) => sendPage(response, next, path.join(spaRoot, "index.html")));
+
+/** Root opens the app: the workspace when signed in, otherwise the sign-in page. */
 app.get("/", auth.redirectHome);
+
+/** Attached 404 page, when the repo has one. */
+app.get("/404", (_request, response, next) => sendPage(response, next, path.join(spaRoot, "404.html")));
+
+app.get("/login", auth.redirectIfAuthenticated, (_request, response, next) => sendPage(response, next, path.join(__dirname, "views", "login.html")));
+
+/** SPA fallback (registered last, after all API routes): any non-API path that
+ *  did not match a static asset or an explicit route renders index.html so the
+ *  attached SPA's client-side routing (dashboard/queue/assignments/approvals/settings)
+ *  works on page refresh. API paths are excluded so mistyped API routes still 404. */
+function pageFallback(request, response, next) {
+  if (request.path.startsWith("/api")) return next();
+  response.status(404).send("Page not found.");
+}
 
 app.get("/api/branding", async (_request, response) => {
   const settings = await database.settings.get();
@@ -175,10 +242,14 @@ app.get("/api/workspace", auth.requireAuth, async (request, response) => {
   response.json({
     user,
     navigation: auth.navigationFor(user),
+    // Headings and descriptions for every page, from pages.config.js.
+    pages: pages.pagesByHref(),
     quotes,
     reports,
     quoters,
     reassignments,
+    // Lets the dashboard show the live Dataverse quote log when someone is signed in.
+    dataverse: dataverse.status(request.session),
     branding: {
       companyName: settings.company_name || "QuoteFlow",
       logoPath: settings.logo_path || "/quoteflow-logo.svg",
@@ -218,6 +289,8 @@ app.post("/api/teams-import/preview", auth.requireRole("Manager", "Qualifier"), 
       new: toReview.filter((item) => item.status === "Ready").length,
       alreadyImported: requests.length - toReview.length,
       needsAttention: toReview.filter((item) => item.status !== "Ready").length,
+      // Repeated log rows that share a form response ID, folded into one request.
+      duplicateRows: result.duplicateRows || 0,
     },
     // Only the rows that matter for the preview, capped so a big log stays fast.
     requests: toReview.slice(0, 200),
@@ -377,6 +450,54 @@ function applyStage(query, logKey, stage) {
   return query;
 }
 
+// Import: adds new rows and updates rows that changed since the last import. Never deletes.
+app.post("/api/request-log/import", requestLogAccess, logUpload.single("file"), async (request, response) => {
+  if (!request.file) {
+    response.status(400).json({ error: "Choose the .xlsx export." });
+    return;
+  }
+  let results;
+  try {
+    results = dataverseLogs.parseDataverseExport(request.file.buffer);
+  } catch (error) {
+    response.status(400).json({ error: error.status ? error.message : "That file could not be read. Make sure it is the .xlsx export." });
+    return;
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const summary = [];
+  for (const result of results) {
+    const log = dataverseLogs.LOGS[result.logKey];
+    const existing = new Map(
+      (await database.connection(log.table).select(log.idColumn, "qf_row_hash")).map((row) => [row[log.idColumn], row.qf_row_hash]),
+    );
+    const toInsert = [];
+    const toUpdate = [];
+    for (const record of result.records) {
+      const savedHash = existing.get(record[log.idColumn]);
+      if (savedHash === undefined) toInsert.push({ ...record, qf_imported_at: now });
+      else if (savedHash !== record.qf_row_hash) toUpdate.push({ ...record, qf_imported_at: now });
+    }
+    await database.connection.transaction(async (trx) => {
+      for (let start = 0; start < toInsert.length; start += 25) {
+        await trx(log.table).insert(toInsert.slice(start, start + 25));
+      }
+      for (const record of toUpdate) {
+        const { [log.idColumn]: id, ...changes } = record;
+        await trx(log.table).where(log.idColumn, id).update(changes);
+      }
+    });
+    summary.push({
+      log: log.label,
+      sheet: result.sheetName,
+      added: toInsert.length,
+      updated: toUpdate.length,
+      unchanged: result.records.length - toInsert.length - toUpdate.length,
+      skipped: result.skipped,
+      missingColumns: result.missingColumns,
+    });
+  }
+  response.json({ summary });
+});
 // List: one page of a log, newest first, with search and stage filters.
 app.get("/api/request-log/:log", requestLogAccess, async (request, response) => {
   const logKey = request.params.log;
@@ -440,6 +561,289 @@ app.get("/api/request-log/:log/:id", requestLogAccess, async (request, response)
     return;
   }
   response.json({ log: log.label, row });
+});
+
+// ---------- Dataverse Quote Log (live table backing the QuoteFlow SPA pages) ----------
+// The same Dataverse Quote Log the attached index.html reads directly from the browser.
+// This server surface reads the local cr714_quotelog table (migration 014) so the branch
+// can serve the same pages from the Node app instead of only from GitHub Pages.
+// Status values match the attached SPA's status() function exactly.
+const quoteLogAccess = requestLogAccess;
+
+function quoteLogStatus(row) {
+  if (row.cr714_datereturnedorkilled) return "Returned";
+  if (row.cr714_completiontime) return "Approved";
+  if (String(row.cr714_sentforrevision).toLowerCase() === "true" || row.cr714_datesentforrevision) return "In revision";
+  if (row.cr714_asapapprovingmanager && row.cr714_assignedto && row.cr714_datequalified) return "Awaiting approval";
+  if (row.cr714_assignedto || row.cr714_dateassigned) return "Assigned";
+  if (row.cr714_datequalified) return "Ready to assign";
+  return "Submitted";
+}
+
+app.get("/api/quote-log", quoteLogAccess, async (request, response) => {
+  const search = String(request.query.search || "").trim();
+  const stage = String(request.query.stage || "");
+  const page = Math.max(0, Number.parseInt(request.query.page, 10) || 0);
+
+  const searchColumns = [
+    "cr714_quotenumber", "cr714_companyname", "cr714_customernumber", "cr714_submittername",
+    "cr714_assignedto", "cr714_ppl", "cr714_recordkey",
+  ];
+  const listColumns = [
+    "cr714_quotelogid", "createdon", "modifiedon", "cr714_recordkey", "cr714_asapapprovingmanager",
+    "cr714_asapnotes", "cr714_assignedto", "cr714_attachmentcount", "cr714_category", "cr714_companyname",
+    "cr714_competitor", "cr714_completiontime", "cr714_customernumber", "cr714_customerorlead",
+    "cr714_dateassigned", "cr714_datequalified", "cr714_datereturnedorkilled", "cr714_datesentforrevision",
+    "cr714_grossprofitpercent", "cr714_itemstoquote", "cr714_lockedindate", "cr714_numberofchanges",
+    "cr714_oldquotenumber", "cr714_qualifierquoternotes", "cr714_quotenumber", "cr714_requestnotes",
+    "cr714_requestpriority", "cr714_revisionnotes", "cr714_sentforrevision", "cr714_sourcefile",
+    "cr714_sourcemodifiedon", "cr714_starttime", "cr714_submitteremail", "cr714_submittername",
+    "cr714_submittingagentrole", "cr714_totalitemsquoted", "cr714_wbsellpricetotal",
+  ];
+
+  const base = () => {
+    const query = database.connection("cr714_quotelog");
+    if (search) {
+      const like = `%${search}%`;
+      query.where((builder) => {
+        for (const column of searchColumns) builder.orWhere(column, "like", like);
+      });
+    }
+    return query;
+  };
+
+  const applyQuoteLogStage = (query, stage) => {
+    // "In revision" means: sentforrevision text (case-insensitive) is 'true', OR
+    // datesentforrevision is set. coalesce() turns a NULL sentforrevision into '' so the
+    // lower() comparison is never NULL (which would otherwise make NOT(...) exclude rows
+    // that are actually not-in-revision).
+    const inRevision = (qb) => qb.where(function () {
+      this.whereRaw("lower(coalesce(cr714_sentforrevision, '')) = 'true'")
+        .orWhereNotNull("cr714_datesentforrevision");
+    });
+    const notInRevision = (qb) => qb
+      .whereRaw("lower(coalesce(cr714_sentforrevision, '')) != 'true'")
+      .whereNull("cr714_datesentforrevision");
+    const awaitingApproval = (qb) => qb
+      .whereNotNull("cr714_asapapprovingmanager")
+      .whereNotNull("cr714_assignedto")
+      .whereNotNull("cr714_datequalified");
+    const assigned = (qb) => qb
+      .whereNotNull("cr714_assignedto")
+      .orWhereNotNull("cr714_dateassigned");
+
+    if (stage === "Returned") {
+      return query.whereNotNull("cr714_datereturnedorkilled");
+    }
+    if (stage === "Approved") {
+      return query.whereNull("cr714_datereturnedorkilled").whereNotNull("cr714_completiontime");
+    }
+    if (stage === "In revision") {
+      return query.whereNull("cr714_datereturnedorkilled")
+        .whereNull("cr714_completiontime")
+        .where(inRevision);
+    }
+    if (stage === "Awaiting approval") {
+      return query
+        .whereNull("cr714_datereturnedorkilled")
+        .whereNull("cr714_completiontime")
+        .where(notInRevision)
+        .whereNotNull("cr714_asapapprovingmanager")
+        .whereNotNull("cr714_assignedto")
+        .whereNotNull("cr714_datequalified");
+    }
+    if (stage === "Assigned") {
+      return query
+        .whereNull("cr714_datereturnedorkilled")
+        .whereNull("cr714_completiontime")
+        .where(notInRevision)
+        .whereNot(awaitingApproval)
+        .where(assigned);
+    }
+    if (stage === "Ready to assign") {
+      return query
+        .whereNull("cr714_datereturnedorkilled")
+        .whereNull("cr714_completiontime")
+        .where(notInRevision)
+        .whereNull("cr714_assignedto")
+        .whereNull("cr714_dateassigned")
+        .whereNotNull("cr714_datequalified");
+    }
+    if (stage === "Submitted") {
+      return query
+        .whereNull("cr714_datereturnedorkilled")
+        .whereNull("cr714_completiontime")
+        .where(notInRevision)
+        .whereNull("cr714_assignedto")
+        .whereNull("cr714_dateassigned")
+        .whereNull("cr714_datequalified");
+    }
+    return query;
+  };
+
+  const filtered = stage ? applyQuoteLogStage(base(), stage) : base();
+
+  const [matching] = await filtered.clone().count({ count: "*" });
+  const rows = await filtered.clone().select(listColumns).orderBy("modifiedon", "desc").limit(100).offset(page * 100);
+
+  const stageNames = ["Submitted", "Ready to assign", "Assigned", "Awaiting approval", "In revision", "Approved", "Returned"];
+  const stages = {};
+  for (const name of stageNames) {
+    const [result] = await applyQuoteLogStage(base(), name).clone().count({ count: "*" });
+    stages[name] = Number(result.count);
+  }
+
+  const [total] = await database.connection("cr714_quotelog").count({ count: "*" });
+  response.set("Cache-Control", "no-store");
+  response.json({
+    table: "cr714_quotelog",
+    total: Number(total.count),
+    matching: Number(matching.count),
+    page,
+    pageSize: 100,
+    stages,
+    rows: rows.map((row) => ({ ...row, status: quoteLogStatus(row) })),
+  });
+});
+
+app.get("/api/quote-log/:id", quoteLogAccess, async (request, response) => {
+  const row = await database.connection("cr714_quotelog").where("cr714_quotelogid", request.params.id).first();
+  if (!row) {
+    response.status(404).json({ error: "Row not found." });
+    return;
+  }
+  response.json({ table: "cr714_quotelog", row: { ...row, status: quoteLogStatus(row) } });
+});
+
+// ---------- Dataverse (live OData) ----------
+// The browser signs in with Microsoft (MSAL) and posts its Dataverse token to
+// /api/auth/dataverse/session. These routes then run OData as that person, pull the
+// client's logs into their mirror tables, and write an assignment back.
+// [Dataverse map] cr714_quotelog -> Quote Log, cr714_mdmlog -> MDM Log.
+
+function dataverseFailure(error, response) {
+  const status = Number(error.status) || 500;
+  if (status >= 500) console.error("Dataverse:", error.message);
+  response.status(status).json({
+    error: status >= 500 ? `Dataverse did not answer: ${error.message}` : error.message,
+    code: error.code || "dataverse-error",
+  });
+}
+
+// Connection state: org url, entity sets, the signed-in person, last sync.
+app.get("/api/dataverse/status", auth.requireAuth, (request, response) => {
+  response.set("Cache-Control", "no-store");
+  response.json(dataverse.status(request.session));
+});
+
+// Pull both Dataverse logs into their mirror tables (new rows added, changed rows
+// updated, rows deleted in Dataverse removed - the mirror is a copy of the table).
+app.post("/api/dataverse/sync", requestLogAccess, async (request, response) => {
+  if (!dataverse.signedIn(request.session)) {
+    response.status(401).json({
+      error: "Sign in with Microsoft to pull the Quote Log and MDM Log from Dataverse.",
+      code: "dataverse-signin-required",
+    });
+    return;
+  }
+  try {
+    const state = await dataverse.sync(request.session);
+    response.json({ syncedAt: state.at, summary: state.summary });
+  } catch (error) {
+    dataverseFailure(error, response);
+  }
+});
+
+// The original SPA's dashboard, from the mirrored Quote Log: how many quotes are in
+// each stage, what the pipeline is worth, and the newest rows.
+app.get("/api/dataverse/overview", auth.requireAuth, async (request, response) => {
+  const status = dataverse.status(request.session);
+  if (!status.signedIn) {
+    response.json({ ...status, total: 0, pipelineValue: 0, needsAssignment: 0, awaitingApproval: 0, stages: {}, recent: [] });
+    return;
+  }
+  try {
+    // A dashboard visit is a gentle sync: no more than once every five minutes.
+    const state = await dataverse.syncIfStale(request.session, 5 * 60 * 1000);
+    const stageColumns = [
+      "cr714_datereturnedorkilled", "cr714_completiontime", "cr714_sentforrevision",
+      "cr714_datesentforrevision", "cr714_asapapprovingmanager", "cr714_assignedto",
+      "cr714_dateassigned", "cr714_datequalified", "cr714_wbsellpricetotal",
+    ];
+    const metricRows = await database.connection("cr714_quotelog").select(stageColumns);
+    const stages = { Submitted: 0, "Ready to assign": 0, Assigned: 0, "Awaiting approval": 0, "In revision": 0, Approved: 0, Returned: 0 };
+    let pipelineValue = 0;
+    for (const row of metricRows) {
+      const stage = quoteLogStatus(row);
+      stages[stage] = (stages[stage] || 0) + 1;
+      pipelineValue += Number(row.cr714_wbsellpricetotal) || 0;
+    }
+    const recentRows = await database.connection("cr714_quotelog").select("*").orderBy("modifiedon", "desc").limit(10);
+    response.set("Cache-Control", "no-store");
+    response.json({
+      ...dataverse.status(request.session),
+      syncedAt: state?.at || status.lastSyncAt,
+      total: metricRows.length,
+      pipelineValue,
+      stages,
+      needsAssignment: stages.Submitted + stages["Ready to assign"],
+      awaitingApproval: stages["Awaiting approval"],
+      recent: recentRows.map((row) => ({
+        id: row.cr714_quotelogid,
+        quoteNumber: row.cr714_quotenumber || row.cr714_oldquotenumber || row.cr714_recordkey || "Pending",
+        companyName: row.cr714_companyname || "",
+        assignedTo: row.cr714_assignedto || "",
+        stage: quoteLogStatus(row),
+        value: Number(row.cr714_wbsellpricetotal) || 0,
+      })),
+    });
+  } catch (error) {
+    dataverseFailure(error, response);
+  }
+});
+
+// Export one log as CSV. Headers are the Dataverse column names so the file maps
+// straight back to the table; the stage column is QuoteFlow's own classification.
+function csvValue(value) {
+  const text = String(value ?? "");
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+app.get("/api/dataverse/log/:log/export", requestLogAccess, async (request, response) => {
+  const logKey = request.params.log;
+  const log = dataverseLogs.LOGS[logKey];
+  if (!log) {
+    response.status(404).json({ error: "Unknown log." });
+    return;
+  }
+  const columns = [log.idColumn, ...log.columns];
+  const rows = await database.connection(log.table).select(columns).orderBy("createdon", "desc").limit(50000);
+  const lines = [[...columns, "stage"].join(",")];
+  for (const row of rows) {
+    lines.push([...columns.map((column) => row[column]), dataverseLogs.stageOf(logKey, row)].map(csvValue).join(","));
+  }
+  const stamp = new Date().toISOString().slice(0, 10);
+  response.set("Content-Type", "text/csv; charset=utf-8");
+  response.set("Content-Disposition", `attachment; filename="QuoteFlow-${logKey}-log-${stamp}.csv"`);
+  response.send(`\uFEFF${lines.join("\r\n")}`);
+});
+
+// Write an assignment back to Dataverse (the original SPA's "Save to Dataverse").
+app.post("/api/dataverse/quote-log/:id/assign", requestLogAccess, async (request, response) => {
+  if (!dataverse.signedIn(request.session)) {
+    response.status(401).json({
+      error: "Sign in with Microsoft to save an assignment to Dataverse.",
+      code: "dataverse-signin-required",
+    });
+    return;
+  }
+  const assignedTo = String(request.body?.assignedTo || "").trim();
+  try {
+    const result = await dataverse.assignQuoteLog(request.session, request.params.id, assignedTo);
+    response.json(result);
+  } catch (error) {
+    dataverseFailure(error, response);
+  }
 });
 
 
@@ -1457,9 +1861,11 @@ app.post("/api/quotes/:id/status", auth.requireAuth, async (request, response) =
   response.json({ id: quote.id, status: quote.status });
 });
 
-app.get("/:role/:page", auth.requirePageAccess, (_request, response) => {
-  response.sendFile(path.join(__dirname, "views", "app.html"));
-});
+app.get("/:role/:page", auth.requirePageAccess, (_request, response, next) => sendPage(response, next, path.join(__dirname, "views", "app.html")));
+
+// Unknown pages 404 instead of falling back to the old single-file SPA, so a mistyped
+// route is visible rather than silently opening a different app.
+app.use(pageFallback);
 
 function fieldValue(field) {
   if (!field) return "";
@@ -1692,8 +2098,7 @@ function normalizeInvoice(document, request) {
 }
 
 async function analyzeBuffer({ buffer, mimetype, originalname, user, template }) {
-  const endpoint = process.env.AZURE_DI_ENDPOINT;
-  const key = process.env.AZURE_DI_KEY;
+  const { endpoint, key } = config.azureDocumentIntelligence;
   if (!endpoint || !key) {
     const error = new Error("Azure Document Intelligence is not configured. Set AZURE_DI_ENDPOINT and AZURE_DI_KEY in .env.");
     error.status = 503;
@@ -1780,24 +2185,26 @@ app.post("/api/quotes/:id/extract", auth.requireRole("Quoter"), async (request, 
   }
 });
 
-app.use((error, _request, response, _next) => {
+app.use((error, request, response, _next) => {
   if (error instanceof multer.MulterError && ["LIMIT_FILE_SIZE", "LIMIT_FILE_COUNT"].includes(error.code)) {
-    console.error("File upload rejected:", error.message);
+    logger.warn("File upload rejected", { id: request.id, code: error.code, message: error.message });
     response.status(413).json({ error: error.code === "LIMIT_FILE_COUNT" ? "Attach no more than 10 files." : "Files must be 20 MB or smaller." });
     return;
   }
   const status = Number(error.status) || 500;
-  if (status >= 500) console.error("Request failed:", error.message);
+  if (status >= 500) logger.exception("Request failed", error, { id: request.id, method: request.method, path: request.path });
   response.status(status).json({
     error: status >= 500 ? "The request could not be completed." : error.message,
   });
 });
 
+for (const warning of validate()) logger.warn("Configuration", { problem: warning });
+
 database.initialize().then(() => {
   app.listen(port, () => {
-    console.log(`QuoteFlow listening on http://localhost:${port}`);
+    logger.info("QuoteFlow listening", { url: `http://localhost:${port}`, env: config.env, store: "database" });
   });
 }).catch((error) => {
-  console.error("Database initialization failed:", error.message);
+  logger.exception("Database initialization failed", error);
   process.exit(1);
 });

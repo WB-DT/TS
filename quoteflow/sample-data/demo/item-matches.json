@@ -1,0 +1,62 @@
+[
+  {
+    "their_item": "HP-55120",
+    "their_uom": "BX",
+    "our_item": "JS5101",
+    "our_uom": "BX"
+  },
+  {
+    "their_item": "HP-30815",
+    "their_uom": "CT",
+    "our_item": "NS1001",
+    "our_uom": "CT"
+  },
+  {
+    "their_item": "HP-71402",
+    "their_uom": "CS",
+    "our_item": "JS5102",
+    "our_uom": "CS"
+  },
+  {
+    "their_item": "HP-88210",
+    "their_uom": "CS",
+    "our_item": "JS5103",
+    "our_uom": "CS"
+  },
+  {
+    "their_item": "HP-12011",
+    "their_uom": "CS",
+    "our_item": "FS6101",
+    "our_uom": "CS"
+  },
+  {
+    "their_item": "HP-44102",
+    "their_uom": "EA",
+    "our_item": "JS5104",
+    "our_uom": "EA"
+  },
+  {
+    "their_item": "HP-93007",
+    "their_uom": "EA",
+    "our_item": "JS5105",
+    "our_uom": "EA"
+  },
+  {
+    "their_item": "HP-60318",
+    "their_uom": "PK",
+    "our_item": "PR3005",
+    "our_uom": "PK"
+  },
+  {
+    "their_item": "HP-21540",
+    "their_uom": "DZ",
+    "our_item": "MR4001",
+    "our_uom": "DZ"
+  },
+  {
+    "their_item": "HP-77030",
+    "their_uom": "CS",
+    "our_item": "FS6102",
+    "our_uom": "CS"
+  }
+]
