@@ -61,7 +61,7 @@ function quoteTable(quotes, heading, options = {}) {
   if (!quotes.length) {
     return '<section class="items-section empty-state"><p>No quotes in this view.</p></section>';
   }
-  const { quoters = [], statusOptions = null, allowAssignment = false, rowLink = false } = options;
+  const { quoters = [], statusOptions = null, allowAssignment = false, rowLink = false, workspaceLink = false } = options;
   const actionsHeading = allowAssignment || statusOptions ? "<th scope=\"col\">Workflow action</th>" : "";
   const rows = quotes.map((quote) => {
     const availableStatuses = statusOptions ? statusOptions(quote) : [];
@@ -74,7 +74,7 @@ function quoteTable(quotes, heading, options = {}) {
       ? `<td><form class="quote-action-form" data-action="assign" data-quote-id="${escapeHtml(quote.databaseId)}"><label class="visually-hidden" for="assign-${escapeHtml(quote.databaseId)}">Assign ${escapeHtml(quote.id)} to Quoter</label><select id="assign-${escapeHtml(quote.databaseId)}" name="quoterId" required><option value="">Choose Quoter</option>${quoters.map((quoter) => `<option value="${escapeHtml(quoter.id)}"${quoter.id === quote.assignedQuoterId ? " selected" : ""}>${escapeHtml(quoter.name)} (${escapeHtml(quoter.team)})</option>`).join("")}</select><button class="table-action-button" type="submit">Assign</button><span class="action-result" role="status"></span></form></td>`
       : "";
     return `<tr${rowLink ? ` class="quote-log-row" data-quote-id="${escapeHtml(quote.databaseId)}" tabindex="0" role="button" aria-label="Open ${escapeHtml(quote.id)}"` : ""}>
-      <td><strong class="quote-id">${escapeHtml(quote.id)}</strong><small class="table-secondary">Updated ${escapeHtml(quote.updated)}</small></td>
+      <td>${workspaceLink ? `<a class="quote-id" href="/quoter/quote-workspace?id=${encodeURIComponent(quote.databaseId)}">${escapeHtml(quote.id)}</a>` : `<strong class="quote-id">${escapeHtml(quote.id)}</strong>`}<small class="table-secondary">Updated ${escapeHtml(quote.updated)}</small></td>
       <td>${escapeHtml(quote.supplier || "Not detected")}</td>
       <td>${escapeHtml(quote.owner)}</td>
       <td>${new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(quote.amount)}</td>
@@ -141,6 +141,9 @@ function renderBrandingPage(branding) {
     <form class="branding-form" id="company-form">
       <div class="branding-field"><label for="company-name-input">Company name</label><input id="company-name-input" name="companyName" type="text" value="${escapeHtml(branding.companyName)}" maxlength="120" required /></div>
       <div class="branding-field"><label for="company-logo-input">Company logo</label><img class="branding-logo-preview" id="branding-logo-preview" src="${escapeHtml(branding.logoPath)}" alt="Current company logo preview" /><input id="company-logo-input" name="logo" type="file" accept="image/png,image/jpeg,image/webp" aria-describedby="logo-file-help" /><p class="section-description" id="logo-file-help">PNG, JPEG, or WebP, up to 5 MB.</p></div>
+      <div class="branding-field"><label for="brand-primary-input">Primary brand color</label><input id="brand-primary-input" name="primaryColor" type="color" value="${escapeHtml(branding.primaryColor || "#12355B")}" aria-describedby="brand-color-help" /></div>
+      <div class="branding-field"><label for="brand-secondary-input">Secondary brand color</label><input id="brand-secondary-input" name="secondaryColor" type="color" value="${escapeHtml(branding.secondaryColor || "#1D6FD8")}" aria-describedby="brand-color-help" /><p class="section-description" id="brand-color-help">Used on the customer quote: the primary color on the savings banner, the secondary color on the header line and buttons. Savings always show in green.</p></div>
+      <div class="branding-field"><label for="brand-slogan-input">Company slogan</label><input id="brand-slogan-input" name="slogan" type="text" value="${escapeHtml(branding.slogan || "")}" maxlength="120" /></div>
       <p class="branding-feedback" id="branding-feedback" role="status" aria-live="polite"></p>
       <div class="branding-actions"><button class="analyze-button" type="submit"><span>Save branding</span></button></div>
     </form>
@@ -1005,8 +1008,8 @@ function renderPageContent(page, quotes, user, reports, quoters, branding, reass
       if (row) openScreeningPanel(row.dataset.quoteId, panel, screeningSettings);
     };
     const tableBody = pageBody.querySelector("tbody");
-    tableBody.addEventListener("click", openRow);
-    tableBody.addEventListener("keydown", (event) => {
+    tableBody?.addEventListener("click", openRow);
+    tableBody?.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       if (event.target.closest(".quote-log-row")) { event.preventDefault(); openRow(event); }
     });
@@ -1021,8 +1024,8 @@ function renderPageContent(page, quotes, user, reports, quoters, branding, reass
       if (row) openReviserPanel(row.dataset.quoteId, panel);
     };
     const tableBody = pageBody.querySelector("tbody");
-    tableBody.addEventListener("click", openRow);
-    tableBody.addEventListener("keydown", (event) => {
+    tableBody?.addEventListener("click", openRow);
+    tableBody?.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       if (event.target.closest(".quote-log-row")) { event.preventDefault(); openRow(event); }
     });
@@ -1063,6 +1066,7 @@ function renderPageContent(page, quotes, user, reports, quoters, branding, reass
     pageBody.innerHTML = quoteTable(quotes, title, {
       quoters,
       allowAssignment: page.href === "/manager/assignments",
+      workspaceLink: page.href === "/quoter/my-quotes",
       statusOptions: ["/manager/approval-queue", "/reviser/approval-queue", "/quoter/my-quotes"].includes(page.href)
         ? (quote) => statusOptionsFor(page, quote, user)
         : null,
@@ -1166,7 +1170,8 @@ async function loadWorkspace() {
         }
       });
     }
-  } catch {
+  } catch (error) {
+    console.error("Workspace failed to load:", error);
     document.body.classList.remove("auth-loading");
     document.querySelector("#page-content").textContent = "Workspace could not be loaded. Refresh to try again.";
   }
@@ -1192,10 +1197,13 @@ function bindBrandingForms(branding) {
     feedback.textContent = "Saving...";
     try {
       const companyName = companyForm.elements.companyName.value.trim();
+      const primaryColor = companyForm.elements.primaryColor.value;
+      const secondaryColor = companyForm.elements.secondaryColor.value;
+      const slogan = companyForm.elements.slogan.value.trim();
       const response = await fetch("/api/branding", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ companyName }),
+        body: JSON.stringify({ companyName, primaryColor, secondaryColor, slogan }),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Branding could not be saved.");

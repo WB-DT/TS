@@ -11,7 +11,7 @@ the client's Dataverse environment.
 
 ## Run it locally
 
-You need Node 20 or newer. No database server, no Entra credentials:
+You need Node 22 or newer. No database server, no Entra credentials:
 
 ```bash
 cd quoteflow
@@ -85,7 +85,7 @@ Two settings are worth knowing:
 - every page in the manifest has a route, a heading, a description and (where it
   belongs to a menu) an entry that can actually be opened.
 
-`.github/workflows/quoteflow-tests.yml` runs the same suite on Node 20 and 22 for
+`.github/workflows/quoteflow-tests.yml` runs the same suite on Node 22 for
 every change under `quoteflow/`. It needs no secrets: SQLite is created by the tests.
 
 ## What runs where
